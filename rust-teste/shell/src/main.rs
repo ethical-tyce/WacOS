@@ -88,6 +88,8 @@ mod som;
 mod sombras;
 mod spot_cursor;
 mod spotlight;
+mod lumen; // Lumen: native launcher query routing, ranking and instant answers
+mod lumen_jobs; // One active search and one replaceable pending query per provider
 mod tempo;
 mod ui;
 mod vidro;

@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
+use std::sync::OnceLock;
 
 use comum::ctxmenu::{self, Item as MItem};
 use comum::windows::core::*;
@@ -42,6 +43,11 @@ use crate::indice;
 use crate::voz;
 use crate::launchpad;
 use crate::quicklook;
+use crate::lumen::{self, Query, Scope};
+use crate::lumen_jobs::LatestWorker;
+
+mod lumen_ui;
+mod lumen_search;
 use crate::{anim, apps, backdrop, dock, liquid, log, menubar, shell, ui, vidro};
 
 // ---- medidas (pt): Sequoia 720 × 60; Tahoe 640 × 56 (seções 39 e 56); Golden Gate barra de 520 × 85 e painel separado
@@ -86,6 +92,28 @@ const T_FRENTE: usize = 9;
 const T_HOLD: usize = 5;
 const T_VOZ: usize = 6;
 const WIN_PREFIXO: &str = "win:";
+
+// Slow providers never build an unbounded backlog while the user types.
+type SearchJob = (i32, String);
+static FILE_WORKER: OnceLock<Option<LatestWorker<SearchJob>>> = OnceLock::new();
+static WEB_WORKER: OnceLock<Option<LatestWorker<SearchJob>>> = OnceLock::new();
+fn launcher_query(raw: &str) -> Query<'_> {
+    if liquid::golden() { Query::parse(raw) } else { Query { scope: Scope::All, text: raw.trim_end() } }
+}
+fn queue_search(gen: i32, raw: String) {
+    let query = Query::parse(&raw);
+    if query.text.chars().count() < 2 { return; }
+    if query.allows_files() && (s().mode != 1 && s().mode != 3 || query.scope != Scope::All) {
+        if let Some(worker) = FILE_WORKER.get_or_init(|| LatestWorker::new("lumen-files", |(gen, q)| search_files(gen, q)).ok()) {
+            worker.submit((gen, raw.clone()));
+        }
+    }
+    if query.allows_web() && (s().mode == 0 || query.scope == Scope::Web) && shell::setting("spotlight_google", "1") == "1" {
+        if let Some(worker) = WEB_WORKER.get_or_init(|| LatestWorker::new("lumen-web", |(gen, q)| fetch_suggestions(gen, q)).ok()) {
+            worker.submit((gen, query.text.to_string()));
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Kind {
@@ -496,6 +524,9 @@ fn tf(i: usize) -> IDWriteTextFormat {
     s().tf.as_ref().unwrap()[i].clone()
 }
 fn metricas() {
+    if liquid::golden() {
+        return lumen_ui::metricas();
+    }
     let st = s();
     let t = liquid::on();
     st.w = if t {
@@ -539,6 +570,7 @@ fn fold(t: &str) -> String {
 }
 /// 0 = não casa. Começo do nome > começo de uma palavra > iniciais > qualquer parte
 fn score(name: &str, q: &str) -> i32 {
+    if liquid::golden() { return lumen::score(name, q, &[]) as i32; }
     let n = fold(name);
     if q.is_empty() {
         return 0;
@@ -1153,6 +1185,7 @@ fn kind_of(path: &str, dir: bool) -> Kind {
 /// ADO, como no C++ (só pelo nome, os mais usados recentemente primeiro). Sem nenhum dos dois (modo foto, serviço parado)
 /// a busca anda pelas pastas do usuário (Mesa, Documentos, Downloads, Imagens, Músicas, Vídeos) até 3 níveis, pelo nome
 fn search_files(gen: i32, q: String) {
+    if liquid::golden() { return lumen_search::search_files(gen, q); }
     let fq = fold(&q);
     let mut out: Vec<Res> = Vec::new();
     if indice::ready() {
@@ -1558,9 +1591,15 @@ fn fetch_suggestions(gen: i32, q: String) {
 }
 // ---- Tahoe: painel de cada modo (Aplicativos, Arquivos, Ações) e os filtros
 fn mode_panel() -> bool {
+    if liquid::golden() {
+        return lumen_ui::mode_panel();
+    }
     liquid::on() && (1..=3).contains(&s().mode)
 }
 fn chips() -> Vec<String> {
+    if liquid::golden() {
+        return lumen_ui::chips();
+    }
     let st = s();
     if !liquid::on() {
         return Vec::new();
@@ -1574,11 +1613,17 @@ fn chips() -> Vec<String> {
     }
 }
 fn has_chips() -> bool {
+    if liquid::golden() {
+        return lumen_ui::has_chips();
+    }
     let st = s();
     (mode_panel() && st.mode != 3) || (liquid::golden() && st.mode == 0 && !st.query.is_empty())
 }
 /// macOS 27: com fichas, a lista começa 6 abaixo delas
 fn list_top() -> f32 {
+    if liquid::golden() {
+        return lumen_ui::list_top();
+    }
     let st = s();
     if liquid::leopard() {
         return st.field_h + 1.0;
@@ -1590,6 +1635,9 @@ fn list_top() -> f32 {
     }
 }
 fn chip_allows(k: Kind, name: &str) -> bool {
+    if liquid::golden() {
+        return lumen_ui::chip_allows(k, name);
+    }
     let st = s();
     let gg_all = liquid::golden() && st.mode == 0;
     if st.chip == 0 || (!mode_panel() && !gg_all) {
@@ -1605,6 +1653,17 @@ fn chip_allows(k: Kind, name: &str) -> bool {
     true
 }
 fn mode_allows(k: Kind) -> bool {
+    let scope = launcher_query(&s().query).scope;
+    let scope_allows = match scope {
+        Scope::All => true,
+        Scope::Apps => matches!(k, Kind::App),
+        Scope::Files | Scope::Content => matches!(k, Kind::Doc | Kind::Folder | Kind::Image | Kind::Media | Kind::Other),
+        Scope::Settings => k == Kind::Setting,
+        Scope::Web => k == Kind::Web,
+    };
+    if scope != Scope::All {
+        return scope_allows;
+    }
     match s().mode {
         1 => k == Kind::App || k == Kind::Calc,
         2 => matches!(k, Kind::Doc | Kind::Folder | Kind::Image | Kind::Media | Kind::Other),
@@ -1762,6 +1821,7 @@ fn build_mode() {
     }
 }
 fn rebuild() {
+    if liquid::golden() { return lumen_search::rebuild(); }
     let st = s();
     st.res.clear();
     st.rows.clear();
@@ -1939,6 +1999,9 @@ fn rebuild() {
 }
 /// posições de tudo no conteúdo (a partir do topo da lista); devolve a altura total
 fn layout() -> f32 {
+    if liquid::golden() {
+        return lumen_ui::layout();
+    }
     let st = s();
     let w_ = st.w;
     if liquid::leopard() {
@@ -2040,12 +2103,18 @@ fn layout() -> f32 {
     y + 6.0
 }
 fn panel_h() -> f32 {
+    if liquid::golden() {
+        return lumen_ui::panel_h();
+    }
     let st = s();
     if st.rows.is_empty() && !has_chips() {
         return st.field_h;
     }
     let lt = list_top();
     lt + (MAX_LIST_H - (lt - st.field_h - 1.0)).min(layout())
+}
+fn footer_h() -> f32 {
+    if liquid::golden() { 32.0 } else { 0.0 }
 }
 fn sc() -> f32 {
     if s().foto.is_some() {
@@ -2065,6 +2134,9 @@ struct Pal {
     place: Cor,
 }
 fn colors() -> Pal {
+    if liquid::golden() {
+        return lumen_ui::colors();
+    }
     let p = |a: [Cor; 8]| Pal { tint: a[0], text: a[1], text2: a[2], sep: a[3], sel: a[4], hi: a[5], card: a[6], place: a[7] };
     // macOS 27: sempre escuro e esfumado, com texto branco, também no modo claro
     if liquid::golden() {
@@ -2083,7 +2155,7 @@ unsafe fn text(rt: &ID2D1RenderTarget, t: &str, tf: &IDWriteTextFormat, r: RectF
 unsafe fn name_text(rt: &ID2D1RenderTarget, t: &str, tf: &IDWriteTextFormat, r: RectF, br: &ID2D1SolidColorBrush, c: Cor) {
     let tw = w(t);
     let Ok(lay) = ui::dw().CreateTextLayout(&tw, tf, r.right - r.left, r.bottom - r.top) else { return };
-    let q = fold(&s().query).trim_end().to_string();
+    let q = fold(launcher_query(&s().query).text);
     if !q.is_empty() {
         let ft = fold(t);
         if let Some(at) = ft.find(&q) {
@@ -2195,6 +2267,9 @@ fn accessory(r: &Res) -> String {
 }
 // ---- Tahoe: a cápsula comprida; com o ponteiro em cima, a ponta recua e a gota se divide nos quatro círculos
 fn compact() -> bool {
+    if liquid::golden() {
+        return lumen_ui::compact();
+    }
     let st = s();
     liquid::on() && !liquid::golden() && st.query.is_empty() && st.mode == 0 && st.h <= st.field_h + 1.5
 }
@@ -2224,6 +2299,9 @@ fn pill_w() -> f32 {
 }
 /// 0 cápsula, 1 painel
 fn morph_t() -> f32 {
+    if liquid::golden() {
+        return lumen_ui::morph_t();
+    }
     let st = s();
     if liquid::on() && !liquid::golden() && st.pill >= 0.0 {
         ((st.pill - pill_w()) / (st.w - pill_w())).clamp(0.0, 1.0)
@@ -2260,6 +2338,9 @@ fn cap_end(pw: f32) -> f32 {
     st.w - (st.w - pw) * anim::spring(since(), 0.20, 0.64)
 }
 fn mode_name(m: i32) -> String {
+    if liquid::golden() {
+        return lumen_ui::mode_name(m);
+    }
     match m {
         1 => tr("Aplicativos"),
         2 => tr("Arquivos"),
@@ -2434,6 +2515,9 @@ fn tinta_gg() -> Cor {
     col(0.09, 0.07, 0.06, a)
 }
 fn tahoe_tint() -> Cor {
+    if liquid::golden() {
+        return lumen_ui::tahoe_tint();
+    }
     let gg = liquid::golden();
     if gg {
         tinta_gg()
@@ -2446,6 +2530,9 @@ fn tahoe_tint() -> Cor {
     }
 }
 pub fn paint() {
+    if liquid::golden() {
+        return lumen_ui::paint();
+    }
     let st = s();
     if !st.visible {
         return;
@@ -2536,6 +2623,9 @@ pub fn paint() {
 }
 #[allow(clippy::too_many_lines)]
 unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f32, _k: f32, _pieces: &mut Vec<backdrop::Piece>) {
+    if liquid::golden() {
+        return lumen_ui::paint_on(dc, in_glass, fade, scale, _k, _pieces);
+    }
     let st = s();
     let rt: ID2D1RenderTarget = dc.cast().unwrap();
     let p = colors();
@@ -3185,7 +3275,7 @@ fn step() -> bool {
     moving |= ease(&mut st.pill, tw, 0.055);
     moving |= now - st.list_in < 260.0;
     let target_h = panel_h();
-    let list_h = (target_h - list_top()).max(0.0);
+    let list_h = (target_h - list_top() - footer_h()).max(0.0);
     if liquid::golden() {
         // macOS 27: o painel não cresce; aparece do tamanho final, esmaecido, em ~140 ms
         if st.h <= fh + 1.5 && target_h > fh + 1.5 {
@@ -3343,13 +3433,24 @@ fn copy_text(t: &str) {
 }
 fn open_row(rowi: i32, reveal: bool) {
     let st = s();
-    if rowi < 0 || rowi as usize >= st.rows.len() || st.rows[rowi as usize].res < 0 {
+    if rowi < 0 || rowi as usize >= st.rows.len() {
         return;
     }
+    if liquid::golden() && st.rows[rowi as usize].ty == RowType::Mode {
+        let mode = st.rows[rowi as usize].sect;
+        if mode == 3 {
+            close(false);
+            win_v();
+        } else {
+            set_mode(mode + 1);
+        }
+        return;
+    }
+    if st.rows[rowi as usize].res < 0 { return; }
     let r = st.res[st.rows[rowi as usize].res as usize].clone();
     if r.kind == Kind::App && !reveal {
         // aprende: este texto leva a este app
-        let q = fold(&st.query).trim_end().to_string();
+        let q = fold(launcher_query(&st.query).text);
         let target = r.target.clone();
         std::thread::spawn(move || learn(&target, &q));
         with_dados(|d| {
@@ -3482,7 +3583,7 @@ fn move_sel(dir: i32) {
         if i < 0 || i as usize >= st.rows.len() {
             return;
         }
-        if st.rows[i as usize].res >= 0 {
+        if st.rows[i as usize].res >= 0 || (liquid::golden() && st.rows[i as usize].ty == RowType::Mode) {
             st.sel = i;
             animate();
             paint();
@@ -3551,6 +3652,9 @@ fn lp_pt(l: LPARAM) -> Ponto {
 }
 /// linha/miniatura embaixo do ponto (coordenadas da janela)
 fn row_at(p: Ponto) -> i32 {
+    if liquid::golden() {
+        return lumen_ui::row_at(p);
+    }
     let st = s();
     if p.y <= list_top() {
         return -1;
@@ -3791,10 +3895,14 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                     let _ = KillTimer(h, T_SEARCH);
                     let q = st.query.trim_end().to_string();
                     let gen = GEN.load(Ordering::Relaxed);
-                    let q2 = q.clone();
-                    std::thread::spawn(move || search_files(gen, q2));
-                    if !q.is_empty() && shell::setting("spotlight_google", "1") == "1" {
-                        std::thread::spawn(move || fetch_suggestions(gen, q));
+                    if liquid::golden() {
+                        queue_search(gen, st.query.clone());
+                    } else {
+                        let q2 = q.clone();
+                        std::thread::spawn(move || search_files(gen, q2));
+                        if !q.is_empty() && shell::setting("spotlight_google", "1") == "1" {
+                            std::thread::spawn(move || fetch_suggestions(gen, q));
+                        }
                     }
                 }
                 T_CARET => {
@@ -3900,12 +4008,32 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                     } else if st.mode != 0 {
                         st.mode = 0;
                         st.chip = 0;
+                        if liquid::golden() { mode_changed(); }
                         refresh();
                     } else {
                         close(true);
                     }
                 }
                 VK_RETURN => open_row(st.sel, ctrl),
+                VK_TAB if liquid::golden() => {
+                    // Complete the selected app, or enter a result's native actions.
+                    if st.sel >= 0 && st.rows[st.sel as usize].ty == RowType::Mode {
+                        open_row(st.sel, false);
+                    } else if st.sel >= 0 && st.rows[st.sel as usize].res >= 0 {
+                        let r = st.res[st.rows[st.sel as usize].res as usize].clone();
+                        if r.kind == Kind::App {
+                            st.query = r.name;
+                            st.sel_all = true;
+                            st.cur.fim();
+                            query_changed();
+                        } else if !row_path(st.sel).is_empty() {
+                            let mut point = POINT { x: (st.w * sc() / 2.0) as i32, y: ((list_top() + 24.0) * sc()) as i32 };
+                            let _ = comum::windows::Win32::Graphics::Gdi::ClientToScreen(h, &mut point);
+                            let packed = LPARAM(((point.x as u32 & 0xffff) | ((point.y as u32 & 0xffff) << 16)) as isize);
+                            row_menu(h, packed, st.sel);
+                        }
+                    }
+                }
                 VK_UP | VK_DOWN => {
                     st.key_nav = true;
                     let dir = if VIRTUAL_KEY(vk) == VK_UP { -1 } else { 1 };
@@ -4081,7 +4209,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                 return LRESULT(0);
             }
             // "Mostrar Mais" / "Mostrar Menos" à direita do cabeçalho da seção
-            if p.y > list_top() {
+            if p.y > list_top() && (!liquid::golden() || p.y < panel_h() - footer_h()) {
                 let y = p.y - list_top() + st.scroll;
                 if let Some(rw) = st.rows.iter().find(|r| r.ty == RowType::Head && r.sect >= 0 && y >= r.r.top && y < r.r.bottom && p.x >= r.r.right - 140.0).cloned() {
                     if st.more.contains(&rw.sect) {
@@ -4169,21 +4297,31 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                 }
                 st.arrasta_texto = false;
             }
-            if liquid::on() && st.open {
-                let was = st.sp_hover.y >= 0.0 && st.sp_hover.y < st.field_h;
-                let now = p.y < st.field_h;
+            if liquid::golden() && st.open {
+                let old_hover = row_at(st.sp_hover);
+                let new_hover = row_at(p);
                 st.sp_hover = p;
-                if (was || now) && st.reveal && !goo_animating() {
-                    animate();
+                if old_hover != new_hover && st.query.is_empty() && st.mode == 0 {
+                    paint();
                 }
             }
-            if liquid::on() && st.open && !st.reveal && st.query.is_empty() && st.mode == 0 && p.y < st.field_h + 8.0 {
-                // Tahoe: o ponteiro em cima da cápsula solta os círculos (a gosma)
-                st.reveal = true;
-                st.reveal_at = anim::now();
-                st.broken = 0;
-                st.pill = pill_w();
-                animate();
+            if !liquid::golden() {
+                if liquid::on() && st.open {
+                    let was = st.sp_hover.y >= 0.0 && st.sp_hover.y < st.field_h;
+                    let now = p.y < st.field_h;
+                    st.sp_hover = p;
+                    if (was || now) && st.reveal && !goo_animating() {
+                        animate();
+                    }
+                }
+                if liquid::on() && st.open && !st.reveal && st.query.is_empty() && st.mode == 0 && p.y < st.field_h + 8.0 {
+                    // Tahoe: o ponteiro em cima da cápsula solta os círculos (a gosma)
+                    st.reveal = true;
+                    st.reveal_at = anim::now();
+                    st.broken = 0;
+                    st.pill = pill_w();
+                    animate();
+                }
             }
             if st.fpress >= 0 {
                 if w.0 & 1 == 0 {
@@ -4212,7 +4350,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                 }
             }
             st.drag_pt = p;
-            let list_h = panel_h() - list_top();
+            let list_h = panel_h() - list_top() - footer_h();
             if p.y < list_top() + 24.0 {
                 st.scroll = (st.scroll - 14.0).max(0.0);
             } else if p.y > list_top() + list_h - 24.0 {
@@ -4307,7 +4445,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
         }
         WM_CONTEXTMENU => return LRESULT(0),
         WM_MOUSEWHEEL => {
-            let list_h = panel_h() - list_top();
+            let list_h = panel_h() - list_top() - footer_h();
             let dz = ((w.0 >> 16) as u16 as i16) as f32 / 120.0;
             let max = (layout() - list_h).max(0.0);
             // a roda acumula no alvo (vários cliques seguidos somam) e o passo anda até ele a cada quadro
@@ -4473,6 +4611,9 @@ pub fn lugar() -> RECT {
 }
 /// o campo do modo de busca (o Apps é mais largo, mas o campo não)
 pub fn largura_campo() -> f32 {
+    if liquid::golden() {
+        return lumen_ui::largura_campo();
+    }
     if liquid::leopard() {
         560.0
     } else if !liquid::on() {
