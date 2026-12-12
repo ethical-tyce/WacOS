@@ -10,7 +10,8 @@ Live refraction consumes clean Direct3D textures from `backdrop_rg.rs`. Capture
 sessions set their update interval before starting; composition follows the DWM
 clock and the selected display rate, retaining the existing 30 Hz battery-saving
 limit. Scene filters and group shadows are cached independently of control
-deformation.
+deformation. The shared upstream glass shader remains available to other surfaces;
+continuous-corner fallback pieces retain their exact Direct2D displacement map.
 
 `anim.rs::control_entry` animates individual controls while surrounding diffusion
 stays stationary. `control_exit` uses separate ink, face, rim and optical curves
